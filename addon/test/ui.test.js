@@ -18,6 +18,7 @@ test('film saves keep the modal open and Discover searches survive selection and
     const root = path.join(__dirname, '..', 'public', 'shelves');
     const film = { imdbId: 'tt1234567', title: 'Test title', type: 'movie', genres: [] };
     const library = { films: {}, status: {}, reviews: {}, lists: [], settings: { tmdb: 'user', country: 'US' } };
+    const patch = (imdbId) => ({ result: { ok: true }, lists: library.lists, views: [], title: { imdbId, film: library.films[imdbId] || null, status: library.status[imdbId] || null, review: library.reviews[imdbId] || null } });
     const requests = [];
     const errors = [];
     page.on('pageerror', (error) => errors.push(error.message));
@@ -58,16 +59,16 @@ test('film saves keep the modal open and Discover searches survive selection and
             const body = request.postDataJSON();
             library.films[body.imdbId] = body;
             library.status[body.imdbId] = body.status || 'library';
-            return json(body);
+            return json(patch(body.imdbId));
         }
         if (endpoint.endsWith('/status')) {
             library.status[film.imdbId] = request.postDataJSON().status;
-            return json(library.films[film.imdbId]);
+            return json(patch(film.imdbId));
         }
         if (endpoint.endsWith('/review')) {
             library.reviews[film.imdbId] = request.postDataJSON();
             library.status[film.imdbId] = 'viewed';
-            return json(library.reviews[film.imdbId]);
+            return json(patch(film.imdbId));
         }
         throw new Error(`Unexpected UI request: ${endpoint}`);
     });

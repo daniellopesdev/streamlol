@@ -22,6 +22,8 @@ const PAGE_TARGET = 20;
 const MAX_SOURCE_PAGES = 6;
 // One combined TMDB request per worker keeps the previous peak of ten TMDB calls.
 const ENRICH_CONCURRENCY = 10;
+// Ranking works on more titles at a time, but each service still gets at most ENRICH_CONCURRENCY calls.
+const RANK_CONCURRENCY = 20;
 
 const COUNTRIES = [
     ['US', 'United States'],
@@ -102,6 +104,22 @@ async function mapPool(items, limit, worker, signal) {
     }
     await Promise.all(Array.from({ length: Math.min(limit, items.length) }, run));
     return results;
+}
+
+// Runs at most `limit` tasks at a time; the rest wait in order.
+function createSlots(limit) {
+    let active = 0;
+    const waiting = [];
+    return async (run) => {
+        if (active < limit) active += 1;
+        else await new Promise((resolve) => waiting.push(resolve));
+        try {
+            return await run();
+        } finally {
+            if (waiting.length) waiting.shift()();
+            else active -= 1;
+        }
+    };
 }
 
 async function tmdbReference(credential, region, type) {
@@ -282,7 +300,7 @@ function enricher(credential, library, filters, ctx) {
         || (!titleLookup && filters.sort === 'rating' && !filters.scope);
     return async (item) => {
         ctx.signal?.throwIfAborted();
-        const facts = await tmdbFacts(credential, type, item.id, { needProviders: fetchProviders })
+        const facts = await ctx.tmdbSlots(() => tmdbFacts(credential, type, item.id, { needProviders: fetchProviders }))
             .catch(() => { ctx.onError?.(); return null; });
         ctx.signal?.throwIfAborted();
         if (!facts || !facts.imdbId) return null;
@@ -291,7 +309,7 @@ function enricher(credential, library, filters, ctx) {
         if (filterPlatforms && !ctx.wantedPlatforms.some((id) => available.has(id))) return null;
         let rating = null;
         if (needImdbRating) {
-            rating = await imdbRating(facts.imdbId, type, { onError: ctx.onError });
+            rating = await ctx.ratingSlots(() => imdbRating(facts.imdbId, type, { onError: ctx.onError }));
             if (filters.minImdb && !(Number(rating) >= Number(filters.minImdb))) return null;
             if (filters.sort === 'rating' && !filters.scope && !(Number(rating) > 0)) return null;
         }
@@ -335,9 +353,10 @@ async function pooledDiscover(credential, library, filters, idFilters, ctx, curs
         const batch = [];
         let cursorAt = 0;
         while (batch.length < window && cursorAt < candidates.length) {
-            const slice = candidates.slice(cursorAt, cursorAt + 10);
+            const missing = Math.ceil((window - batch.length) / 10) * 10;
+            const slice = candidates.slice(cursorAt, cursorAt + missing);
             cursorAt += slice.length;
-            const enriched = await mapPool(slice, ENRICH_CONCURRENCY, enrich, ctx.signal);
+            const enriched = await mapPool(slice, RANK_CONCURRENCY, enrich, ctx.signal);
             batch.push(...enriched.filter(Boolean));
         }
         batch.sort(byImdbDesc);
@@ -383,7 +402,15 @@ async function tmdbDiscover(credential, library, filters, cursor, hideViewed, si
         excludeGenres: tmdbGenreIds(filters.excludeGenres, ref.tmdbGenres),
         platforms: wantedPlatforms,
     };
-    const ctx = { ref, genreNames, wantedPlatforms, hideViewed, signal };
+    const ctx = {
+        ref,
+        genreNames,
+        wantedPlatforms,
+        hideViewed,
+        signal,
+        tmdbSlots: createSlots(ENRICH_CONCURRENCY),
+        ratingSlots: createSlots(ENRICH_CONCURRENCY),
+    };
     if (isPooled(scope)) return pooledDiscover(credential, library, filters, idFilters, ctx, cursor);
 
     const rating = filters.sort === 'rating';
@@ -409,7 +436,7 @@ async function tmdbDiscover(credential, library, filters, cursor, hideViewed, si
         const page = await cached(key, HOUR / 4, async () => {
             let complete = true;
             const enrich = enricher(credential, { status: {} }, filters, { ...publicContext, onError: () => { complete = false; } });
-            const payload = await tmdb(credential, pathname, params);
+            const payload = await ctx.tmdbSlots(() => tmdb(credential, pathname, params));
             const candidates = (payload.results || []).filter((item) => {
                 if (!matchesLocal(item, titleLocal)) return false;
                 if (scope && !titleMatches(item, filters.q)) return false;
@@ -447,13 +474,18 @@ async function tmdbDiscover(credential, library, filters, cursor, hideViewed, si
         const pageBudget = MAX_SOURCE_PAGES * 3;
         while (pool.length < gather && pagesUsed < pageBudget && page <= totalPages) {
             signal?.throwIfAborted();
-            const payload = useTopRated
-                ? await sourcePage(`/${kind}/top_rated`, { page, language: 'en-US' })
-                : await sourcePage(`/discover/${kind}`, tmdbParams(idFilters, page));
-            totalPages = payload.totalPages;
-            pool.push(...payload.results);
-            pagesUsed += 1;
-            page += 1;
+            // Ask for every page still needed at once. The page count is unknown until the first
+            // answer; pages past the end come back empty.
+            const missing = Math.ceil((gather - pool.length) / PAGE_TARGET);
+            const available = pagesUsed ? totalPages - page + 1 : missing;
+            const pages = Array.from({ length: Math.min(missing, available, pageBudget - pagesUsed) }, (_, index) => page + index);
+            const payloads = await Promise.all(pages.map((number) => (useTopRated
+                ? sourcePage(`/${kind}/top_rated`, { page: number, language: 'en-US' })
+                : sourcePage(`/discover/${kind}`, tmdbParams(idFilters, number)))));
+            totalPages = payloads[0].totalPages;
+            payloads.forEach((payload) => pool.push(...payload.results));
+            pagesUsed += pages.length;
+            page += pages.length;
         }
         pool.sort(byImdbDesc);
         const results = pool.slice(skip, skip + PAGE_TARGET);

@@ -195,6 +195,21 @@
         return state.library;
     }
 
+    // Sends an edit and applies just what it changed to the local library.
+    async function edit(path, options) {
+        const { result, lists, views, title } = await api(`${path}?patch=1`, options);
+        const lib = state.library;
+        lib.lists = lists;
+        lib.views = views;
+        if (title) {
+            [['films', title.film], ['status', title.status], ['reviews', title.review]].forEach(([key, value]) => {
+                if (value) lib[key][title.imdbId] = value;
+                else delete lib[key][title.imdbId];
+            });
+        }
+        return result;
+    }
+
     async function loadReference(country = state.draft?.country || state.filters.country || state.library?.settings?.country || 'US') {
         const type = state.type;
         const reference = await api(`/reference?country=${encodeURIComponent(country)}&type=${type}`);
@@ -538,34 +553,51 @@
 
     // ---------- cards ----------
 
+    // Cards are reused between renders while they look the same, which keeps loaded posters on
+    // screen and avoids rebuilding every card on each edit, filter or extra page.
+    const cards = new Map();
+    let renderPass = 0;
+
+    function startRenderPass() {
+        renderPass += 1;
+        if (cards.size > 3000) cards.clear();
+    }
+
     function filmCard(film, badgeText) {
         const poster = film.poster ? `<img src="${escapeHtml(film.poster)}" alt="" loading="lazy">` : '';
         const badge = badgeText ? `<div class="badge">${escapeHtml(badgeText)}</div>` : '';
         const viewed = state.library?.status?.[film.imdbId] === 'viewed' && state.active.kind === 'discover'
             ? '<div class="badge seen">Seen</div>' : '';
-        const node = el(`
+        const html = `
           <button type="button" class="card" title="${escapeHtml(film.title || '')}">
             <div class="poster">${poster}${badge}${viewed}</div>
             <div class="card-title">${escapeHtml(film.title || film.imdbId)}</div>
             <div class="card-sub">${escapeHtml(film.year || '')}</div>
           </button>
-        `);
+        `;
+        const saved = cards.get(film.imdbId);
+        // A title can be listed twice in one render; the second one needs its own card.
+        const reusable = saved && saved.html === html && saved.pass !== renderPass;
+        const node = reusable ? saved.node : el(html);
+        if (!saved || saved.pass !== renderPass) cards.set(film.imdbId, { html, node, pass: renderPass });
         node.onclick = () => openFilm(film);
         return node;
     }
 
+    function badgeFor(film) {
+        if (state.active.kind === 'viewed') {
+            const date = new Date(film.viewedAt || film.addedAt || Date.now());
+            return date.toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
+        }
+        if (state.active.kind !== 'discover' && state.library?.reviews?.[film.imdbId]) {
+            return `You ${state.library.reviews[film.imdbId].score}`;
+        }
+        return film.imdbRating ? `★ ${film.imdbRating}` : '';
+    }
+
     function renderGrid(films, into) {
         const grid = el('<div class="grid"></div>');
-        films.forEach((film) => {
-            let badge = film.imdbRating ? `★ ${film.imdbRating}` : '';
-            if (state.active.kind === 'viewed') {
-                const date = new Date(film.viewedAt || film.addedAt || Date.now());
-                badge = date.toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
-            } else if (state.active.kind !== 'discover' && state.library?.reviews?.[film.imdbId]) {
-                badge = `You ${state.library.reviews[film.imdbId].score}`;
-            }
-            grid.appendChild(filmCard(film, badge));
-        });
+        films.forEach((film) => grid.appendChild(filmCard(film, badgeFor(film))));
         into.appendChild(grid);
     }
 
@@ -610,6 +642,7 @@
     }
 
     function renderMain() {
+        startRenderPass();
         view.innerHTML = '';
 
         const head = el('<div class="head"></div>');
@@ -1332,7 +1365,7 @@
         if (bar) view.appendChild(bar);
         const toolbar = el('<div class="controls"></div>');
         const input = el(`<input class="input grow" placeholder="Filter this shelf" value="${escapeHtml(state.shelf.q)}">`);
-        input.oninput = () => { state.shelf.q = input.value; renderShelfBody(); };
+        input.oninput = () => { state.shelf.q = input.value; startRenderPass(); renderShelfBody(); };
         toolbar.appendChild(input);
         const sorts = [['added', 'Added'], ['recent', 'Recent'], ['title', 'A–Z'], ['year', 'Year'], ['imdb', 'IMDb'], ['score', 'My score']];
         toolbar.appendChild(segmented(sorts, state.shelf.sort, (id) => { state.shelf.sort = id; render(); }, 'sm'));
@@ -1343,7 +1376,14 @@
         renderShelfBody();
     }
 
+    // Large shelves render in steps as you scroll. The number shown survives edits and resets
+    // when a different set of titles is shown.
+    const SHELF_STEP = 120;
+    let shelfWindow = { key: '', count: SHELF_STEP };
+    let shelfObserver = null;
+
     function renderShelfBody() {
+        shelfObserver?.disconnect();
         const old = view.querySelector('[data-shelf-body]');
         if (old) old.remove();
         const body = el('<div data-shelf-body></div>');
@@ -1352,13 +1392,41 @@
         if (q) films = films.filter((film) => (film.title || '').toLowerCase().includes(q));
         if (!films.length) {
             body.appendChild(q ? el('<div class="empty">No titles on this shelf match that.</div>') : emptyShelf());
-        } else if (state.active.kind === 'viewed' && state.shelf.sort === 'recent') {
-            calendarGroups(films).forEach((group) => {
-                body.appendChild(el(`<div class="month">${escapeHtml(group.label)}<span>${group.films.length}</span></div>`));
-                renderGrid(group.films, body);
-            });
         } else {
-            renderGrid(films, body);
+            const key = JSON.stringify([state.active, state.type, state.shelf]);
+            if (shelfWindow.key !== key) shelfWindow = { key, count: SHELF_STEP };
+            const byMonth = state.active.kind === 'viewed' && state.shelf.sort === 'recent';
+            const groups = byMonth ? calendarGroups(films) : [{ films }];
+            const flat = groups.flatMap((group) => group.films.map((film) => ({ film, group })));
+            let shown = 0;
+            let grid = null;
+            let current = null;
+            const showUntil = (count) => {
+                for (const { film, group } of flat.slice(shown, count)) {
+                    if (group !== current) {
+                        current = group;
+                        if (group.label) body.appendChild(el(`<div class="month">${escapeHtml(group.label)}<span>${group.films.length}</span></div>`));
+                        grid = body.appendChild(el('<div class="grid"></div>'));
+                    }
+                    grid.appendChild(filmCard(film, badgeFor(film)));
+                }
+                shown = Math.min(count, flat.length);
+            };
+            showUntil(shelfWindow.count);
+            if (shown < flat.length) {
+                const more = body.appendChild(el('<div class="more-row" aria-hidden="true"></div>'));
+                shelfObserver = new IntersectionObserver((entries) => {
+                    if (!entries.some((entry) => entry.isIntersecting)) return;
+                    shelfWindow.count += SHELF_STEP;
+                    showUntil(shelfWindow.count);
+                    body.appendChild(more);
+                    // Observe again: the marker can still be in range after one step.
+                    shelfObserver.unobserve(more);
+                    if (shown < flat.length) shelfObserver.observe(more);
+                    else more.remove();
+                }, { rootMargin: '1200px' });
+                shelfObserver.observe(more);
+            }
         }
         view.appendChild(body);
     }
@@ -1440,8 +1508,7 @@
             platforms: data.platforms || [],
             description: data.description || '',
         };
-        const refresh = async () => {
-            await reload();
+        const refresh = () => {
             if (modalRoot.contains(modal)) {
                 renderActions();
                 renderScores();
@@ -1462,27 +1529,27 @@
             const status = state.library.status[data.imdbId];
             if (!stored) {
                 actions.appendChild(button('+ Library', 'btn', async () => {
-                    await api('/films', { method: 'POST', body: { ...payload, status: 'library' } });
+                    await edit('/films', { method: 'POST', body: { ...payload, status: 'library' } });
                     toast(`Added “${label}” to Library`);
-                    await refresh();
+                    refresh();
                 }));
                 actions.appendChild(button('✓ Mark viewed', 'btn', async () => {
-                    await api('/films', { method: 'POST', body: { ...payload, status: 'viewed' } });
+                    await edit('/films', { method: 'POST', body: { ...payload, status: 'viewed' } });
                     toast(`Marked “${label}” as viewed`);
-                    await refresh();
+                    refresh();
                 }));
             } else {
                 actions.appendChild(button(status === 'viewed' ? '✓ Viewed' : '✓ Mark viewed', `btn ${status === 'viewed' ? 'on' : ''}`, async () => {
                     const next = status === 'viewed' ? 'library' : 'viewed';
-                    await api(`/films/${data.imdbId}/status`, { method: 'POST', body: { status: next } });
+                    await edit(`/films/${data.imdbId}/status`, { method: 'POST', body: { status: next } });
                     toast(next === 'viewed' ? `Marked “${label}” as viewed` : `“${label}” back in Library`);
-                    await refresh();
+                    refresh();
                 }));
                 actions.appendChild(button('Remove', 'btn ghost danger', async () => {
                     if (!window.confirm(`Remove “${label}” from your library?`)) return;
-                    await api(`/films/${data.imdbId}`, { method: 'DELETE' });
+                    await edit(`/films/${data.imdbId}`, { method: 'DELETE' });
                     toast(`Removed “${label}”`);
-                    await refresh();
+                    refresh();
                 }));
             }
 
@@ -1520,10 +1587,10 @@
             const review = state.library.reviews[data.imdbId];
             for (let score = 1; score <= 10; score += 1) {
                 scores.appendChild(button(String(score), `score ${review && Math.round(review.score) === score ? 'on' : ''}`, async () => {
-                    if (!state.library.films[data.imdbId]) await api('/films', { method: 'POST', body: payload });
-                    await api(`/films/${data.imdbId}/review`, { method: 'POST', body: { score, note: review?.note || '' } });
+                    if (!state.library.films[data.imdbId]) await edit('/films', { method: 'POST', body: payload });
+                    await edit(`/films/${data.imdbId}/review`, { method: 'POST', body: { score, note: review?.note || '' } });
                     toast(`Rated “${label}” ${score}/10`);
-                    await refresh();
+                    refresh();
                 }));
             }
         }
@@ -1537,15 +1604,15 @@
             (state.library.lists || []).forEach((list) => {
                 const inList = list.filmIds.includes(data.imdbId);
                 listRow.appendChild(button(`${inList ? '✓ ' : '+ '}${escapeHtml(list.name)}`, `chip ${inList ? 'on' : ''}`, async () => {
-                    if (!state.library.films[data.imdbId]) await api('/films', { method: 'POST', body: payload });
+                    if (!state.library.films[data.imdbId]) await edit('/films', { method: 'POST', body: payload });
                     if (inList) {
-                        await api(`/lists/${list.id}/films/${data.imdbId}`, { method: 'DELETE' });
+                        await edit(`/lists/${list.id}/films/${data.imdbId}`, { method: 'DELETE' });
                         toast(`Removed “${label}” from ${list.name}`);
                     } else {
-                        await api(`/lists/${list.id}/films`, { method: 'POST', body: { imdbId: data.imdbId, film: payload } });
+                        await edit(`/lists/${list.id}/films`, { method: 'POST', body: { imdbId: data.imdbId, film: payload } });
                         toast(`Added “${label}” to ${list.name}`);
                     }
-                    await refresh();
+                    refresh();
                 }));
             });
             listRow.appendChild(button('+ New list', 'chip add', () => createList(payload)));
@@ -1616,12 +1683,12 @@
     async function createList(film) {
         const name = await promptName('New list');
         if (!name) return;
-        const list = await api('/lists', { method: 'POST', body: { name } });
-        if (film) await api(`/lists/${list.id}/films`, { method: 'POST', body: { imdbId: film.imdbId, film } });
+        const list = await edit('/lists', { method: 'POST', body: { name } });
+        if (film) await edit(`/lists/${list.id}/films`, { method: 'POST', body: { imdbId: film.imdbId, film } });
         state.listsOpen = true;
         state.active = { kind: 'list', id: list.id };
         modalRoot.innerHTML = '';
-        await afterShelfEdit(`List “${list.name}” created`);
+        afterShelfEdit(`List “${list.name}” created`);
         render();
     }
 
@@ -1630,17 +1697,17 @@
         if (!list) return;
         const name = await promptName('Rename list', list.name);
         if (!name) return;
-        await api(`/lists/${list.id}`, { method: 'PATCH', body: { name } });
-        await afterShelfEdit(`Renamed to “${name}”`);
+        await edit(`/lists/${list.id}`, { method: 'PATCH', body: { name } });
+        afterShelfEdit(`Renamed to “${name}”`);
         render();
     }
 
     async function deleteList() {
         const list = state.library.lists.find((item) => item.id === state.active.id);
         if (!list || !window.confirm(`Delete "${list.name}"? Titles stay in Library.`)) return;
-        await api(`/lists/${list.id}`, { method: 'DELETE' });
+        await edit(`/lists/${list.id}`, { method: 'DELETE' });
         state.active = { kind: 'library' };
-        await afterShelfEdit(`Deleted “${list.name}”`);
+        afterShelfEdit(`Deleted “${list.name}”`);
         render();
     }
 
@@ -1661,8 +1728,8 @@
         const suggested = state.filters.scope ? scopeTitle(state.filters.scope) : (state.filters.q ? `“${state.filters.q}”` : '');
         const name = await promptName('Save as Stremio Board row', suggested);
         if (!name) return;
-        await api('/views', { method: 'POST', body: { name, filters: { ...state.filters, type: state.type } } });
-        await afterShelfEdit(`Saved “${name}”`);
+        await edit('/views', { method: 'POST', body: { name, filters: { ...state.filters, type: state.type } } });
+        afterShelfEdit(`Saved “${name}”`);
     }
 
     async function openSettings() {
@@ -1794,8 +1861,7 @@
         if (event.key === 'Escape' && !typing && modalRoot.lastElementChild) modalRoot.lastElementChild.remove();
     });
 
-    async function afterShelfEdit(message) {
-        await reload();
+    function afterShelfEdit(message) {
         setInstallLink();
         // Manifest version is content-hashed; if Shelves are already installed the Board
         // picks up changes without installing another addon.

@@ -92,6 +92,19 @@ function publicLibrary(library) {
     };
 }
 
+function patchFor(library, result, imdbId) {
+    const patch = { result, lists: library.lists, views: library.views };
+    if (imdbId) {
+        patch.title = {
+            imdbId,
+            film: library.films[imdbId] || null,
+            status: library.status[imdbId] || null,
+            review: library.reviews[imdbId] || null,
+        };
+    }
+    return patch;
+}
+
 function publicOrigin(req) {
     try {
         const url = new URL(`${req.secure ? 'https' : 'http'}://${req.get('host')}`);
@@ -441,78 +454,44 @@ function createApp() {
         res.json(publicLibrary(library).settings);
     }));
 
-    app.post('/api/:token/films', asyncRoute(async (req, res) => {
-        const film = await update(req.params.token, (library) => actions.upsertFilm(library, req.body || {}, req.body?.status));
-        res.json(film);
-    }));
-
-    app.post('/api/:token/films/:imdbId/status', asyncRoute(async (req, res) => {
-        const film = await update(req.params.token, (library) => actions.setStatus(library, req.params.imdbId, req.body?.status));
-        res.json(film);
-    }));
-
-    app.post('/api/:token/films/:imdbId/viewed-at', asyncRoute(async (req, res) => {
-        const film = await update(req.params.token, (library) => actions.setViewedAt(library, req.params.imdbId, req.body?.viewedAt));
-        res.json(film);
-    }));
-
-    app.post('/api/:token/films/:imdbId/review', asyncRoute(async (req, res) => {
-        const review = await update(req.params.token, (library) => actions.setReview(library, req.params.imdbId, req.body || {}));
-        res.json(review);
-    }));
-
-    app.delete('/api/:token/films/:imdbId/review', asyncRoute(async (req, res) => {
-        await update(req.params.token, (library) => actions.clearReview(library, req.params.imdbId));
-        res.json({ ok: true });
-    }));
-
-    app.delete('/api/:token/films/:imdbId', asyncRoute(async (req, res) => {
-        await update(req.params.token, (library) => actions.removeFilm(library, req.params.imdbId));
-        res.json({ ok: true });
-    }));
-
-    app.post('/api/:token/lists', asyncRoute(async (req, res) => {
-        const list = await update(req.params.token, (library) => actions.addList(library, req.body?.name));
-        res.json(list);
-    }));
-
-    app.post('/api/:token/lists/reorder', asyncRoute(async (req, res) => {
-        await update(req.params.token, (library) => actions.reorderLists(library, req.body?.ids || []));
-        res.json({ ok: true });
-    }));
-
-    app.patch('/api/:token/lists/:id', asyncRoute(async (req, res) => {
-        const list = await update(req.params.token, (library) => actions.renameList(library, req.params.id, req.body?.name));
-        res.json(list);
-    }));
-
-    app.delete('/api/:token/lists/:id', asyncRoute(async (req, res) => {
-        await update(req.params.token, (library) => actions.deleteList(library, req.params.id));
-        res.json({ ok: true });
-    }));
-
-    app.post('/api/:token/lists/:id/films', asyncRoute(async (req, res) => {
-        const list = await update(req.params.token, (library) => {
-            if (req.body?.film) actions.upsertFilm(library, req.body.film, req.body.film.status);
-            return actions.addFilmToList(library, req.params.id, req.body?.imdbId || req.body?.film?.imdbId);
+    // Edits answer with their own result. With ?patch=1 they answer with everything the edit
+    // changed instead, so the website can update its copy without downloading the library again.
+    function editRoute(mutate, imdbIdOf = () => null) {
+        return asyncRoute(async (req, res) => {
+            let library;
+            const body = req.body || {};
+            const saved = await update(req.params.token, (draft) => {
+                library = draft;
+                return mutate(draft, req.params, body);
+            });
+            const result = saved === library ? { ok: true } : saved;
+            res.json(req.query.patch === '1' ? patchFor(library, result, imdbIdOf(req.params, body)) : result);
         });
-        res.json(list);
-    }));
+    }
+    const filmParam = (params) => params.imdbId;
 
-    app.delete('/api/:token/lists/:id/films/:imdbId', asyncRoute(async (req, res) => {
-        const list = await update(req.params.token, (library) => actions.removeFilmFromList(library, req.params.id, req.params.imdbId));
-        res.json(list);
-    }));
+    app.post('/api/:token/films', editRoute(
+        (library, params, body) => actions.upsertFilm(library, body, body.status),
+        (params, body) => body.imdbId
+    ));
+    app.post('/api/:token/films/:imdbId/status', editRoute((library, { imdbId }, body) => actions.setStatus(library, imdbId, body.status), filmParam));
+    app.post('/api/:token/films/:imdbId/viewed-at', editRoute((library, { imdbId }, body) => actions.setViewedAt(library, imdbId, body.viewedAt), filmParam));
+    app.post('/api/:token/films/:imdbId/review', editRoute((library, { imdbId }, body) => actions.setReview(library, imdbId, body), filmParam));
+    app.delete('/api/:token/films/:imdbId/review', editRoute((library, { imdbId }) => actions.clearReview(library, imdbId), filmParam));
+    app.delete('/api/:token/films/:imdbId', editRoute((library, { imdbId }) => actions.removeFilm(library, imdbId), filmParam));
 
-    app.post('/api/:token/views', asyncRoute(async (req, res) => {
-        const view = await update(req.params.token, (library) => actions.addView(library, req.body?.name, req.body?.filters));
-        res.json(view);
-    }));
+    app.post('/api/:token/lists', editRoute((library, params, body) => actions.addList(library, body.name)));
+    app.post('/api/:token/lists/reorder', editRoute((library, params, body) => actions.reorderLists(library, body.ids || [])));
+    app.patch('/api/:token/lists/:id', editRoute((library, { id }, body) => actions.renameList(library, id, body.name)));
+    app.delete('/api/:token/lists/:id', editRoute((library, { id }) => actions.deleteList(library, id)));
+    app.post('/api/:token/lists/:id/films', editRoute((library, { id }, body) => {
+        if (body.film) actions.upsertFilm(library, body.film, body.film.status);
+        return actions.addFilmToList(library, id, body.imdbId || body.film?.imdbId);
+    }, (params, body) => body.imdbId || body.film?.imdbId));
+    app.delete('/api/:token/lists/:id/films/:imdbId', editRoute((library, { id, imdbId }) => actions.removeFilmFromList(library, id, imdbId), filmParam));
 
-    app.delete('/api/:token/views/:id', asyncRoute(async (req, res) => {
-        await update(req.params.token, (library) => actions.deleteView(library, req.params.id));
-        res.json({ ok: true });
-    }));
+    app.post('/api/:token/views', editRoute((library, params, body) => actions.addView(library, body.name, body.filters)));
+    app.delete('/api/:token/views/:id', editRoute((library, { id }) => actions.deleteView(library, id)));
 
     app.use((error, req, res, next) => {
         if (res.destroyed) return;

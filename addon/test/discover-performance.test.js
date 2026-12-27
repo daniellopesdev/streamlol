@@ -12,15 +12,16 @@ for (const sort of ['popular', 'rating']) {
         const totalPages = sort === 'rating' ? 3 : 1;
         let calls = 0;
         let referenceCalls = 0;
-        let active = 0;
+        const active = {};
         let peak = 0;
         t.mock.method(global, 'fetch', async (input) => {
             const url = new URL(input);
             calls += 1;
-            active += 1;
-            peak = Math.max(peak, active);
+            // TMDB and Cinemeta are separate services with separate limits.
+            active[url.hostname] = (active[url.hostname] || 0) + 1;
+            peak = Math.max(peak, active[url.hostname]);
             await delay(20);
-            active -= 1;
+            active[url.hostname] -= 1;
             if (url.hostname === 'v3-cinemeta.strem.io') {
                 const id = Number(/tt(\d+)/.exec(url.pathname)[1]) - base;
                 return Response.json({ meta: { imdbRating: String(8 + id / 100) } });
@@ -54,7 +55,7 @@ for (const sort of ['popular', 'rating']) {
         library.settings.tmdbToken = 'mock-token';
         const start = performance.now();
         const result = await discover(library, { type: 'movie', country: 'US', sort, genres: ['Drama'], yearFrom: sort === 'rating' ? '2019' : '2018' });
-        t.diagnostic(`${calls} upstream calls, ${Math.round(performance.now() - start)}ms with 20ms simulated upstream latency, peak ${peak} requests`);
+        t.diagnostic(`${calls} upstream calls, ${Math.round(performance.now() - start)}ms with 20ms simulated upstream latency, peak ${peak} requests per service`);
         assert.equal(result.results.length, 20);
         assert.equal(result.results.every((film) => film.platforms.includes('Netflix')), true);
         if (sort === 'rating') {
