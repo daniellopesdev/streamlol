@@ -60,14 +60,23 @@ function cleanFilters(input = {}) {
     };
 }
 
+// Remembers choices that disagree with Stremio, so the next sync does not undo them.
+function setOverride(library, imdbId, kind) {
+    library.overrides = library.overrides || {};
+    if (kind) library.overrides[imdbId] = { kind, at: Date.now() };
+    else delete library.overrides[imdbId];
+}
+
 function upsertFilm(library, input, status) {
     const film = cleanFilm(input, library.films[input.imdbId]);
     library.films[film.imdbId] = film;
     if (status === 'viewed') {
         library.status[film.imdbId] = 'viewed';
         film.viewedAt = film.viewedAt || Date.now();
+        setOverride(library, film.imdbId, null);
     } else if (status === 'library' || !library.status[film.imdbId]) {
         if (library.status[film.imdbId] !== 'viewed') library.status[film.imdbId] = 'library';
+        if (library.overrides?.[film.imdbId]?.kind === 'removed') setOverride(library, film.imdbId, 'library');
     }
     return film;
 }
@@ -75,6 +84,8 @@ function upsertFilm(library, input, status) {
 function setStatus(library, imdbId, status) {
     const film = filmFor(library, imdbId);
     if (status !== 'library' && status !== 'viewed') throw httpError('Invalid status', 400);
+    if (status === 'viewed') setOverride(library, imdbId, null);
+    else if (library.status[imdbId] === 'viewed') setOverride(library, imdbId, 'library');
     library.status[imdbId] = status;
     if (status === 'viewed') film.viewedAt = film.viewedAt || Date.now();
     return film;
@@ -101,6 +112,7 @@ function setReview(library, imdbId, input) {
         updatedAt: Date.now(),
     };
     library.status[imdbId] = 'viewed';
+    setOverride(library, imdbId, null);
     library.films[imdbId].viewedAt = library.films[imdbId].viewedAt || Date.now();
     return library.reviews[imdbId];
 }
@@ -115,6 +127,7 @@ function removeFilm(library, imdbId) {
     delete library.films[imdbId];
     delete library.status[imdbId];
     delete library.reviews[imdbId];
+    setOverride(library, imdbId, 'removed');
     library.lists.forEach((list) => {
         list.filmIds = list.filmIds.filter((id) => id !== imdbId);
     });

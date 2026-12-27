@@ -25,17 +25,18 @@ function tmdbInfo(credential, type, tmdbId) {
     return tmdb(credential, `/${tmdbKind(type)}/${tmdbId}`, { append_to_response: append });
 }
 
-async function tmdbFilms(credential, type, items, excludeId) {
+// With `deferIds` the IMDb id is left out (one TMDB call per title) and resolved when a title is opened.
+async function tmdbFilms(credential, type, items, { imdbId: excludeId, tmdbId: excludeTmdbId, deferIds = false } = {}) {
     const unique = [];
     const seen = new Set();
     items.forEach((item) => {
-        if (!item || !item.poster_path || seen.has(item.id)) return;
+        if (!item || !item.poster_path || item.id === excludeTmdbId || seen.has(item.id)) return;
         seen.add(item.id);
         unique.push(item);
     });
     const films = await mapPool(unique.slice(0, ROW_SIZE + 5), 6, async (item) => {
-        const imdbId = await imdbIdFor(credential, type, item.id).catch(() => null);
-        if (!imdbId || imdbId === excludeId) return null;
+        const imdbId = deferIds ? null : await imdbIdFor(credential, type, item.id).catch(() => null);
+        if (!deferIds && (!imdbId || imdbId === excludeId)) return null;
         return {
             imdbId,
             type,
@@ -78,7 +79,12 @@ async function details(library, typeInput, imdbId) {
         throw error;
     }
     const type = typeOf(typeInput);
-    const meta = (await cinemetaMeta(type, imdbId)) || {};
+    const credential = credentialFor(library);
+    const [found, tmdbId] = await Promise.all([
+        cinemetaMeta(type, imdbId),
+        credential ? tmdbIdFor(credential, type, imdbId).catch(() => null) : null,
+    ]);
+    const meta = found || {};
     const base = {
         imdbId,
         type,
@@ -98,11 +104,8 @@ async function details(library, typeInput, imdbId) {
         directorLabel: type === 'series' ? 'Created by' : 'Directed by',
         source: 'cinemeta',
     };
-    const credential = credentialFor(library);
-    if (!credential) return base;
+    if (!tmdbId) return base;
     try {
-        const tmdbId = await tmdbIdFor(credential, type, imdbId);
-        if (!tmdbId) return base;
         const info = await tmdbInfo(credential, type, tmdbId);
         const credits = type === 'series' ? info.aggregate_credits : info.credits;
         const cast = ((credits && credits.cast) || []).slice(0, 12).map((person) => ({
@@ -132,7 +135,7 @@ async function details(library, typeInput, imdbId) {
     }
 }
 
-async function suggestions(library, typeInput, imdbId) {
+async function suggestions(library, typeInput, imdbId, { deferIds = false } = {}) {
     const type = typeOf(typeInput);
     const info = await details(library, type, imdbId);
     const credential = credentialFor(library);
@@ -145,20 +148,21 @@ async function suggestions(library, typeInput, imdbId) {
     const maker = info.directors.find((person) => person.id);
     const genreIds = (info.tmdbGenres || []).slice(0, 2);
     const kind = tmdbKind(type);
+    const options = { imdbId, tmdbId: info.tmdbId, deferIds };
 
     const rows = await Promise.all([
         tmdbFilms(credential, type, [
             ...((full.recommendations && full.recommendations.results) || []),
             ...((full.similar && full.similar.results) || []),
-        ], imdbId).then((films) => ({ id: 'similar', title: 'More like this', films })),
+        ], options).then((films) => ({ id: 'similar', title: 'More like this', films })),
         lead
             ? personRow(credential, type, lead, 'cast')
-                .then((items) => tmdbFilms(credential, type, items, imdbId))
+                .then((items) => tmdbFilms(credential, type, items, options))
                 .then((films) => ({ id: `cast_${lead.id}`, title: `Starring ${lead.name}`, films, person: lead, role: 'cast' }))
             : null,
         maker
             ? personRow(credential, type, maker, 'crew')
-                .then((items) => tmdbFilms(credential, type, items, imdbId))
+                .then((items) => tmdbFilms(credential, type, items, options))
                 .then((films) => ({ id: `crew_${maker.id}`, title: `${info.directorLabel} ${maker.name}`, films, person: maker, role: 'crew' }))
             : null,
         genreIds.length
@@ -168,12 +172,19 @@ async function suggestions(library, typeInput, imdbId) {
                 'vote_count.gte': 200,
                 include_adult: false,
             })
-                .then((payload) => tmdbFilms(credential, type, payload.results || [], imdbId))
+                .then((payload) => tmdbFilms(credential, type, payload.results || [], options))
                 .then((films) => ({ id: 'genre', title: `More ${info.genres.slice(0, 2).join(' & ')}`, films }))
             : null,
     ].map((pending) => Promise.resolve(pending).catch(() => null)));
 
     return { source: 'tmdb', rows: rows.filter((row) => row && row.films.length) };
+}
+
+async function imdbLookup(library, typeInput, tmdbId) {
+    if (!/^\d{1,10}$/.test(String(tmdbId))) throw Object.assign(new Error('Invalid TMDB id'), { status: 400 });
+    const imdbId = await imdbIdFor(credentialFor(library), typeOf(typeInput), tmdbId);
+    if (!imdbId) throw Object.assign(new Error('This title has no IMDb page, so it cannot be opened.'), { status: 404 });
+    return imdbId;
 }
 
 async function personFilms(library, typeInput, personId, role, name, excludeId) {
@@ -187,9 +198,9 @@ async function personFilms(library, typeInput, personId, role, name, excludeId) 
     }
     const person = { id: Number(personId), name };
     const items = await personRow(credential, type, person, role === 'crew' ? 'crew' : 'cast');
-    const films = await tmdbFilms(credential, type, items, excludeId);
+    const films = await tmdbFilms(credential, type, items, { imdbId: excludeId });
     const label = role === 'crew' ? (type === 'series' ? 'Created by' : 'Directed by') : 'Starring';
     return { id: `${role}_${personId}`, title: `${label} ${name || ''}`.trim(), films, person, role };
 }
 
-module.exports = { details, suggestions, personFilms };
+module.exports = { details, suggestions, imdbLookup, personFilms };

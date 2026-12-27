@@ -95,7 +95,7 @@ test('film saves keep the modal open and Discover searches survive selection and
     await page.locator('.sp-person .sp-text').click();
     await page.locator('.scope-name').waitFor();
     await input().fill('Batman');
-    await page.getByRole('button', { name: /Titles matching/ }).click();
+    await page.getByRole('button', { name: /titles matching/ }).click();
     await page.locator('.card').first().waitFor();
     assert.equal(await page.locator('.scope').count(), 0, 'title searches clear the selected person scope');
     assert.equal(requests.filter((item) => item.endpoint === '/discover').at(-1).params.q, 'Batman');
@@ -118,7 +118,7 @@ test('film saves keep the modal open and Discover searches survive selection and
     await cancelled;
     releaseSlow();
     assert.equal(await page.locator('.card-title').first().textContent(), 'Test title');
-    await page.getByRole('button', { name: 'Filters', exact: true }).click();
+    await page.getByRole('button', { name: /^Filters/ }).click();
     const referenceRequested = page.waitForRequest((request) => request.url().includes('/reference?') && request.url().includes('country=PT'));
     await page.locator('.where select').selectOption('PT');
     await referenceRequested;

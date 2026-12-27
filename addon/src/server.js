@@ -5,7 +5,7 @@ const express = require('express');
 const { toMeta } = require('./catalog');
 const { discover, reference } = require('./discover');
 const { credentialFor, credentialSource, verifyCredential } = require('./tmdb');
-const { details, suggestions, personFilms } = require('./details');
+const { details, suggestions, imdbLookup, personFilms } = require('./details');
 const { searchScopes } = require('./scopes');
 const stremio = require('./stremio');
 const { createInterface } = require('./manifest');
@@ -84,8 +84,9 @@ function asyncRoute(handler) {
 
 function publicLibrary(library) {
     const { tmdbToken, ...settings } = library.settings;
+    const { overrides, ...shared } = library;
     return {
-        ...library,
+        ...shared,
         settings: { ...settings, tmdb: credentialSource(library) },
         stremio: stremio.publicStatus(library.stremio),
     };
@@ -175,6 +176,7 @@ function createApp() {
                 manifestUrl,
                 installUrl,
                 tmdb: credentialSource(library),
+                country: library.settings.country,
             }));
         });
     }
@@ -260,7 +262,11 @@ function createApp() {
     }));
 
     app.get('/api/:token/suggestions/:type/:imdbId', asyncRoute(async (req, res) => {
-        res.json(await suggestions(req.library, req.params.type, req.params.imdbId));
+        res.json(await suggestions(req.library, req.params.type, req.params.imdbId, { deferIds: req.query.deferIds === '1' }));
+    }));
+
+    app.get('/api/:token/imdb/:type/:tmdbId', asyncRoute(async (req, res) => {
+        res.json({ imdbId: await imdbLookup(req.library, req.params.type, req.params.tmdbId) });
     }));
 
     app.get('/api/:token/person/:personId', asyncRoute(async (req, res) => {
@@ -559,8 +565,8 @@ function catalogRoute(req, res, next) {
         return;
     }
     load(token, { required: true })
-        .then((library) => stremio.freshLibrary(token, library))
         .then((library) => {
+            stremio.syncInBackground(token, library);
             const iface = createInterface(library, resolveView);
             return iface.get('catalog', req.params.type, req.params.id, parseExtra(req.params.extra));
         })

@@ -8,7 +8,7 @@ function escapeJson(value) {
     return JSON.stringify(value).replace(/</g, '\\u003c');
 }
 
-function appPage({ token, manifestUrl, installUrl, tmdb, origin }) {
+function appPage({ token, manifestUrl, installUrl, tmdb, country, origin }) {
     const html = fs.readFileSync(INDEX, 'utf8');
     const boot = {
         token,
@@ -17,6 +17,7 @@ function appPage({ token, manifestUrl, installUrl, tmdb, origin }) {
         manifestUrl,
         installUrl,
         tmdb: tmdb || null,
+        country: country || 'US',
         ads: adsConfig(),
     };
     return html.replace(

@@ -1,4 +1,4 @@
-const { load, update } = require('./store');
+const { claim, load, update } = require('./store');
 const { upsertFilm } = require('./library');
 const { cinemetaMeta } = require('./cinemeta');
 const { mapPool } = require('./discover');
@@ -8,7 +8,9 @@ const ADDON_ID = 'com.streamlol.shelves';
 const IMDB_RE = /^tt\d{4,}$/;
 const AUTO_SYNC_MS = 15 * 60 * 1000;
 const ENRICH_LIMIT = 400;
+const SYNC_RETRY_MS = 60 * 1000;
 const inflight = new Map();
+const attempts = new Map();
 
 function httpError(message, status, code) {
     const error = new Error(message);
@@ -75,6 +77,7 @@ function stremioItems(raw) {
                 watched,
                 inLibrary,
                 addedAt: Date.parse(item._ctime) || null,
+                lastWatched: Date.parse(state.lastWatched) || 0,
                 watchedAt: watched ? (Date.parse(state.lastWatched) || Date.parse(item._mtime) || null) : null,
             };
         })
@@ -89,10 +92,14 @@ function posterFor(item, meta) {
 
 // One-way, additive: Stremio adds titles and upgrades them to viewed. Titles it imported
 // and you never touched (no review, no list) leave again when they leave Stremio.
+// Titles you removed or moved back to Library here keep that choice (library.overrides).
 function mergeStremio(library, items, metas = new Map()) {
     const result = { added: 0, viewed: 0, removed: 0, total: items.length };
     const present = new Set(items.map((item) => item.imdbId));
+    const overrides = library.overrides || {};
     items.forEach((item) => {
+        const override = overrides[item.imdbId];
+        if (override?.kind === 'removed') return;
         const existing = library.films[item.imdbId];
         const meta = metas.get(item.imdbId) || null;
         if (!existing) {
@@ -116,7 +123,10 @@ function mergeStremio(library, items, metas = new Map()) {
             if (item.watched) result.viewed += 1;
             return;
         }
+        // Moved back to Library here: only a newer viewing in Stremio marks it viewed again.
+        if (override && item.lastWatched <= override.at) return;
         if (item.watched && library.status[item.imdbId] !== 'viewed') {
+            delete overrides[item.imdbId];
             library.status[item.imdbId] = 'viewed';
             existing.viewedAt = existing.viewedAt || item.watchedAt || Date.now();
             result.viewed += 1;
@@ -125,7 +135,7 @@ function mergeStremio(library, items, metas = new Map()) {
     const listed = new Set(library.lists.flatMap((list) => list.filmIds));
     Object.values(library.films).forEach((film) => {
         if (film.origin !== 'stremio' || present.has(film.imdbId)) return;
-        if (library.status[film.imdbId] !== 'library' || library.reviews[film.imdbId] || listed.has(film.imdbId)) return;
+        if (library.status[film.imdbId] !== 'library' || library.reviews[film.imdbId] || listed.has(film.imdbId) || overrides[film.imdbId]) return;
         delete library.films[film.imdbId];
         delete library.status[film.imdbId];
         result.removed += 1;
@@ -149,7 +159,9 @@ async function runSync(token) {
         throw error;
     }
     const items = stremioItems(raw);
-    const fresh = items.filter((item) => !library.films[item.imdbId]).slice(0, ENRICH_LIMIT);
+    const fresh = items
+        .filter((item) => !library.films[item.imdbId] && library.overrides[item.imdbId]?.kind !== 'removed')
+        .slice(0, ENRICH_LIMIT);
     const metas = new Map();
     await mapPool(fresh, 8, async (item) => {
         const meta = await cinemetaMeta(item.type, item.imdbId);
@@ -179,12 +191,23 @@ function isStale(library, maxAge = AUTO_SYNC_MS) {
     return !link.lastSync || Date.now() - link.lastSync > maxAge;
 }
 
-// Used by catalog requests (Stremio Board/TV): sync if stale, but never block longer than `waitMs`.
-async function freshLibrary(token, library, waitMs = 4000) {
-    if (!isStale(library)) return library;
-    const pending = sync(token).then(() => load(token)).catch(() => library);
-    const timeout = new Promise((resolve) => setTimeout(() => resolve(library), waitMs));
-    return Promise.race([pending, timeout]);
+// Keeps a Vercel function alive after it responds; elsewhere the promise simply runs.
+// Same lookup as waitUntil() in @vercel/functions, whose import adds about 200 ms to a cold start.
+function waitUntil(promise) {
+    globalThis[Symbol.for('@vercel/request-context')]?.get?.()?.waitUntil?.(promise);
+}
+
+// Used by catalog requests (Stremio Board/TV): they answer from saved data at once and this
+// refreshes it for the next request. The Board asks for every row at the same time, often from
+// several server instances, so only one of them syncs and failures wait before retrying.
+function syncInBackground(token, library) {
+    if (!isStale(library) || inflight.has(token)) return;
+    if (Date.now() - (attempts.get(token) || 0) < SYNC_RETRY_MS) return;
+    if (attempts.size > 5000) attempts.clear();
+    attempts.set(token, Date.now());
+    waitUntil(claim(`sync:${token}`, SYNC_RETRY_MS)
+        .then((claimed) => (claimed ? sync(token) : null))
+        .catch(() => {}));
 }
 
 function publicStatus(link) {
@@ -291,7 +314,7 @@ module.exports = {
     mergeStremio,
     sync,
     isStale,
-    freshLibrary,
+    syncInBackground,
     publicStatus,
     addonCollection,
     findShelvesAddon,

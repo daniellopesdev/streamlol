@@ -5,6 +5,15 @@ const crypto = require('crypto');
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, '..', 'data');
 const TOKEN_RE = /^[a-f0-9]{24}$/;
 const queues = new Map();
+const MAX_SAVE_ATTEMPTS = 12;
+
+// Saves only if nobody else saved since we read. KEYS: library, revision. ARGV: expected revision, library JSON.
+const SAVE_IF_UNCHANGED = `
+if (redis.call('GET', KEYS[2]) or '') ~= ARGV[1] then return 0 end
+redis.call('SET', KEYS[1], ARGV[2])
+redis.call('INCR', KEYS[2])
+return 1
+`;
 
 let redisClient = null;
 
@@ -15,6 +24,7 @@ function emptyLibrary() {
         reviews: {},
         lists: [],
         views: [],
+        overrides: {},
         settings: { country: 'US', hideViewed: true },
     };
 }
@@ -41,6 +51,7 @@ function normalize(parsed) {
         reviews: parsed.reviews || {},
         lists: parsed.lists || [],
         views: parsed.views || [],
+        overrides: parsed.overrides || {},
         settings: { ...emptyLibrary().settings, ...(parsed.settings || {}) },
     };
 }
@@ -87,6 +98,14 @@ function redisKey(token) {
     return `streamlol:library:${token}`;
 }
 
+function revisionKey(token) {
+    return `${redisKey(token)}:revision`;
+}
+
+function fromStored(stored) {
+    return normalize(typeof stored === 'string' ? JSON.parse(stored) : stored);
+}
+
 async function load(token, { required = false } = {}) {
     assertToken(token);
     function missing() {
@@ -95,9 +114,8 @@ async function load(token, { required = false } = {}) {
     }
     const client = redis();
     if (client) {
-        const parsed = await client.get(redisKey(token));
-        if (!parsed) return missing();
-        return normalize(typeof parsed === 'string' ? JSON.parse(parsed) : parsed);
+        const stored = await client.get(redisKey(token));
+        return stored ? fromStored(stored) : missing();
     }
     assertWritableStorage();
     const file = fileFor(token);
@@ -105,13 +123,7 @@ async function load(token, { required = false } = {}) {
     return normalize(JSON.parse(fs.readFileSync(file, 'utf8')));
 }
 
-async function save(token, library) {
-    assertToken(token);
-    const client = redis();
-    if (client) {
-        await client.set(redisKey(token), library);
-        return;
-    }
+function saveFile(token, library) {
     assertWritableStorage();
     fs.mkdirSync(DATA_DIR, { recursive: true });
     const file = fileFor(token);
@@ -120,12 +132,30 @@ async function save(token, library) {
     fs.renameSync(tmp, file);
 }
 
+// Other server instances can save between our read and write, so re-apply the edit on their version.
+async function updateRedis(client, token, mutator) {
+    const keys = [redisKey(token), revisionKey(token)];
+    for (let attempt = 1; attempt <= MAX_SAVE_ATTEMPTS; attempt += 1) {
+        const [stored, revision] = await client.mget(...keys);
+        const library = stored ? fromStored(stored) : emptyLibrary();
+        const result = await mutator(library);
+        const saved = await client.eval(SAVE_IF_UNCHANGED, keys, [String(revision ?? ''), JSON.stringify(library)]);
+        if (Number(saved) === 1) return result === undefined ? library : result;
+        await new Promise((resolve) => setTimeout(resolve, Math.random() * 25 * attempt));
+    }
+    throw Object.assign(new Error('Your library is being updated elsewhere. Try again in a moment.'), { status: 503 });
+}
+
+// The mutator may run more than once; it must only change the library it is given.
 function update(token, mutator) {
     const prev = queues.get(token) || Promise.resolve();
     const next = prev.then(async () => {
+        assertToken(token);
+        const client = redis();
+        if (client) return updateRedis(client, token, mutator);
         const library = await load(token);
         const result = await mutator(library);
-        await save(token, library);
+        saveFile(token, library);
         return result === undefined ? library : result;
     });
     const settled = next.then(() => {}, () => {});
@@ -134,6 +164,13 @@ function update(token, mutator) {
         if (queues.get(token) === settled) queues.delete(token);
     });
     return next;
+}
+
+// True for the first server instance to ask within `ttlMs`. A single process always wins its own claim.
+async function claim(name, ttlMs) {
+    const client = redis();
+    if (!client) return true;
+    return Boolean(await client.set(`streamlol:claim:${name}`, 1, { nx: true, px: ttlMs }));
 }
 
 function createToken() {
@@ -154,8 +191,8 @@ module.exports = {
     emptyLibrary,
     assertToken,
     load,
-    save,
     update,
+    claim,
     createToken,
     createId,
     storageMode,

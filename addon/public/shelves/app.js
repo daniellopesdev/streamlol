@@ -1397,12 +1397,14 @@
         backdrop.onclick = (event) => { if (event.target === backdrop) close(); };
 
         let info = null;
-        let rows = [];
         try {
-            [info, rows] = await Promise.all([
-                api(`/details/${type}/${film.imdbId}`),
-                api(`/suggestions/${type}/${film.imdbId}`).then((payload) => payload.rows || []).catch(() => []),
-            ]);
+            if (!film.imdbId) film.imdbId = (await api(`/imdb/${type}/${film.tmdbId}`)).imdbId;
+        } catch (error) {
+            if (modalRoot.contains(modal)) modal.querySelector('.hero-facts').textContent = error.message;
+            return;
+        }
+        try {
+            info = await api(`/details/${type}/${film.imdbId}`);
         } catch {
             info = film;
         }
@@ -1551,7 +1553,9 @@
         renderLists();
         body.appendChild(lists);
 
-        renderSuggestions(body, rows, type);
+        // Suggestions are slow and optional, so the panel never waits for them.
+        const suggested = await api(`/suggestions/${type}/${data.imdbId}?deferIds=1`).catch(() => ({}));
+        if (modalRoot.contains(modal)) renderSuggestions(body, suggested.rows, type);
     }
 
     function renderSuggestions(body, rows, type) {
@@ -1766,6 +1770,11 @@
 
     function render() {
         setupAds();
+        if (!state.library) {
+            view.innerHTML = '';
+            view.appendChild(skeletonGrid());
+            return;
+        }
         if (!hasTmdb()) {
             renderSetup();
             return;
@@ -1797,16 +1806,22 @@
 
     (async () => {
         try {
-            await reload();
-            await probeDeviceSession();
+            // The page already carries the country and TMDB status, so nothing here has to wait
+            // for the library. Stremio and the filter reference only fill in details later.
+            const library = api('');
             if (hasTmdb()) {
-                state.filters.country = state.library.settings.country || 'US';
-                await loadReference();
-                await search();
-            }
+                state.filters.country = boot.country || 'US';
+                loadReference().then(() => { if (state.filtersOpen) render(); }).catch(() => {});
+                search();
+            } else render();
+            state.library = await library;
+            boot.tmdb = state.library.settings.tmdb || null;
             render();
             autoSync();
+            probeDeviceSession().then(() => { if (view.querySelector('.nudge')) render(); });
         } catch (error) {
+            searchController?.abort();
+            state.requestId += 1;
             view.innerHTML = `<div class="empty error">${escapeHtml(error.message)}</div>`;
         }
     })();
